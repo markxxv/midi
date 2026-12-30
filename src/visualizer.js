@@ -1,414 +1,408 @@
 import * as THREE from 'three';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
 import { lowerBound, clamp } from './utils.js';
+import { keyboardLayout, isBlackKey, noteSpan, random01 } from './visual-layout.js';
+import { CrystalShader, TrailShader, RippleShader, ParticleShader, AtmosphereShader, FloorShader, FinishShader, GlowShader, PlumeShader } from './cinematic-shaders.js';
 
 const THEMES = {
-  aurora: { background: '#060916', colors: ['#b69bff', '#50f0e7', '#ff88bf', '#ffc48d', '#688bff'], grid: '#65518c' },
-  ember: { background: '#12090e', colors: ['#ff996a', '#ffd07c', '#fa587f', '#ffbba6', '#d873ff'], grid: '#81434e' },
-  ocean: { background: '#04121a', colors: ['#48dfed', '#61aaff', '#a1f1ed', '#61e7ae', '#a198ff'], grid: '#226b7d' },
-  mono: { background: '#0b0c11', colors: ['#f4f1ea', '#aaa6ba', '#d5d4e9', '#a6d5d6', '#f7f7ff'], grid: '#474453' },
+  aurora: { background:'#090f20', accent:'#8f9eff', colors:['#a6b8ff','#56d9e3','#e5b7ff','#f4e1b4','#7b8bf5'], style:0, trail:1.55, air:1.15 },
+  ember:  { background:'#100c09', accent:'#be8750', colors:['#eb9b43','#ffdb98','#d37b43','#f2bf88','#ffe5bb'], style:1, trail:1.05, air:.88 },
+  ocean:  { background:'#04141c', accent:'#43a9bb', colors:['#5cc3eb','#7de6c8','#8c9fea','#40bdd8','#c0ebff'], style:2, trail:2.1, air:1.55 },
+  mono:   { background:'#0c0d12', accent:'#9a9daf', colors:['#f2eee3','#c1ccdf','#b9b4c3','#e6ded1','#8f9caa'], style:3, trail:.84, air:.7 },
 };
-const BLACK_KEYS = new Set([1, 3, 6, 8, 10]);
-const HIT_Z = 5;
-const NOTE_POOL_SIZE = 650;
-const PARTICLES_PER_HIT = 5;
-const PARTICLE_CAP = 700;
+const STRIKE = 5;
+const VISIBLE_DISTANCE = 57;
+const NOTE_CAP = 1400;
+const PARTICLE_CAP = 6000;
+const PULSE_CAP = 160;
+const IMPACT_LIFE = 1.65;
+const RANGE = {min:36,max:96};
 
-// Fine, monochromatic grain applied AFTER bloom and antialiasing so it remains
-// at output resolution and is captured in recordings. The 0 setting bypasses it.
-const FilmGrainShader = {
-  uniforms: {
-    tDiffuse: { value: null },
-    amount: { value: 0.03 },
-    frame: { value: 0 },
-  },
-  vertexShader: `
-    varying vec2 vUv;
-    void main() {
-      vUv = uv;
-      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-    }
-  `,
-  fragmentShader: `
-    uniform sampler2D tDiffuse;
-    uniform float amount;
-    uniform float frame;
-    varying vec2 vUv;
-    void main() {
-      vec4 color = texture2D(tDiffuse, vUv);
-      float noise = fract(sin(dot(gl_FragCoord.xy + vec2(frame * 3.1, frame * 7.9), vec2(12.9898, 78.233))) * 43758.5453);
-      float luminance = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
-      float grain = (noise - 0.5) * amount * (0.45 + min(luminance, 1.0) * 0.55);
-      gl_FragColor = vec4(clamp(color.rgb + grain, 0.0, 1.0), color.a);
-    }
-  `,
-};
-
-function line(from, to, color, opacity = .3) {
-  return new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(...from), new THREE.Vector3(...to)]),
-    new THREE.LineBasicMaterial({ color, transparent: true, opacity, depthWrite: false }));
+function shader(definition, options={}) {
+  return new THREE.ShaderMaterial({
+    uniforms:THREE.UniformsUtils.clone(definition.uniforms),
+    vertexShader:definition.vertexShader,fragmentShader:definition.fragmentShader,
+    ...options,
+  });
+}
+function additive(definition) {
+  return shader(definition,{transparent:true,depthWrite:false,blending:THREE.AdditiveBlending,side:THREE.DoubleSide});
+}
+function batch(geometry,material,count) {
+  const mesh=new THREE.InstancedMesh(geometry,material,count);
+  mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  mesh.setColorAt(0,new THREE.Color(1,1,1));
+  mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+  mesh.count=0;
+  mesh.frustumCulled=false;
+  return mesh;
+}
+function finishBatch(mesh,count) {
+  mesh.count=count;
+  mesh.instanceMatrix.needsUpdate=true;
+  mesh.instanceColor.needsUpdate=true;
+}
+function body(w,h,d,material,r=.05) {
+  return new THREE.Mesh(new RoundedBoxGeometry(w,h,d,3,Math.min(w/2,h/2,d/2,r)),material);
 }
 
 export class MidiVisualizer {
   constructor(element) {
-    this.host = element;
-    this.speed = 3.6;
-    this.glow = 1.4;
-    this.grain = 0.03;
-    this.particlesEnabled = true;
-    this.motionEnabled = true;
-    this.themeName = 'aurora';
-    this.theme = THEMES.aurora;
-    this.ratio = '16:9';
-    this.song = null;
-    this.exportSize = null;
-    this.laneWidth = .36;
-    this.maxDuration = 8;
-    this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(this.theme.background);
-    this.scene.fog = new THREE.FogExp2(this.theme.background, .012);
-    this.camera = new THREE.PerspectiveCamera(40, 16 / 9, .1, 180);
-    this.camera.position.set(0, 13.5, 21);
-    this.camera.lookAt(0, 0, -5);
-    this.renderer = new THREE.WebGLRenderer({ alpha: false, antialias: true, powerPreference: 'high-performance', preserveDrawingBuffer: false });
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.3;
-    this.renderer.setClearColor(this.theme.background);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    this.renderer.domElement.setAttribute('aria-label', 'Animated three-dimensional MIDI piano roll');
+    this.host=element;
+    this.speed=3.6;
+    this.glow=1.4;
+    this.grain=.03;
+    this.particlesEnabled=true;
+    this.motionEnabled=true;
+    this.themeName='ember';
+    this.theme=THEMES.ember;
+    this.palette=this.theme.colors.map(c=>new THREE.Color(c));
+    this.ratio='16:9';
+    this.song=null;
+    this.maxDuration=4;
+    this.aspect=16/9;
+    this.exportSize=null;
+    this.dirty=true;
+    this.lastTime=NaN;
+    this.matrix=new THREE.Matrix4();
+    this.tempColor=new THREE.Color();
+    this.active=new Map();
+    this.scene=new THREE.Scene();
+    this.scene.background=new THREE.Color(this.theme.background);
+    this.camera=new THREE.PerspectiveCamera(42,16/9,.1,220);
+    this.renderer=new THREE.WebGLRenderer({alpha:false,antialias:true,powerPreference:'high-performance',preserveDrawingBuffer:false});
+    this.renderer.outputColorSpace=THREE.SRGBColorSpace;
+    this.renderer.toneMapping=THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure=1.0;
+    this.renderer.domElement.setAttribute('aria-label','Cinematic three-dimensional MIDI piano roll');
     this.host.appendChild(this.renderer.domElement);
-    // Default canvas antialiasing does not smooth EffectComposer's offscreen
-    // render targets; MSAA on the actual composer target fixes piano key edges.
-    const target = new THREE.WebGLRenderTarget(1, 1, {
-      type: THREE.HalfFloatType,
-      samples: 4,
-      depthBuffer: true,
-      stencilBuffer: false,
-    });
-    this.composer = new EffectComposer(this.renderer, target);
-    this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(1, 1), this.glow, .75, .2);
+
+    const target=new THREE.WebGLRenderTarget(1,1,{type:THREE.HalfFloatType,samples:Math.min(4,this.renderer.capabilities.maxSamples||0),depthBuffer:true});
+    this.composer=new EffectComposer(this.renderer,target);
+    this.composer.addPass(new RenderPass(this.scene,this.camera));
+    this.bloomPass=new ShaderPass(GlowShader);
+    this.bloomPass.uniforms.uPixel.value=new THREE.Vector2(1,1);
     this.composer.addPass(this.bloomPass);
-    // FXAA is the edge-cleanup fallback for remaining fine detail.
-    this.fxaaPass = new ShaderPass(FXAAShader);
+    this.fxaaPass=new ShaderPass(FXAAShader);
     this.composer.addPass(this.fxaaPass);
-    this.grainPass = new ShaderPass(FilmGrainShader);
-    this.composer.addPass(this.grainPass);
-    // OutputPass applies the renderer's tone mapping and sRGB conversion.
+    this.finishPass=new ShaderPass(FinishShader);
     this.composer.addPass(new OutputPass());
-    this.scene.add(new THREE.AmbientLight(0xadb6ff, 1.2));
-    const lamp = new THREE.PointLight(0x9188ff, 85, 65);
-    lamp.position.set(0, 9, 4);
-    this.scene.add(lamp);
-    this.world = new THREE.Group();
+    this.composer.addPass(this.finishPass);
+
+    const room=new RoomEnvironment();
+    const pmrem=new THREE.PMREMGenerator(this.renderer);
+    this.environment=pmrem.fromScene(room,.05);
+    this.scene.environment=this.environment.texture;
+    this.scene.environmentIntensity=.42;
+    room.dispose(); pmrem.dispose();
+    this.scene.add(new THREE.HemisphereLight(0xfff0de,0x151b29,.63));
+    this.keyLight=new THREE.DirectionalLight(0xffe6c6,.85);
+    this.keyLight.position.set(-7,12,10);
+    this.scene.add(this.keyLight);
+    this.rimLight=new THREE.DirectionalLight(this.theme.accent,1.05);
+    this.rimLight.position.set(6,5,-12);
+    this.scene.add(this.rimLight);
+
+    this.world=new THREE.Group();
     this.scene.add(this.world);
-    this.createStars();
-    this.noteGeometry = new THREE.BoxGeometry(1, 1, 1);
-    this.noteMaterials = [];
-    this.createNotePool();
-    this.createPulsePool();
-    this.createImpactParticles();
-    this.keys = [];
+    this.createAtmosphere();
+    this.createFloor();
+    this.createNotes();
+    this.createImpacts();
+    this.keys=[];
     this.constructWorld();
-    this.observe = new ResizeObserver(() => this.resize());
+    this.observe=new ResizeObserver(()=>this.resize());
     this.observe.observe(element);
     this.resize();
   }
 
-  createStars() {
-    const count = 900;
-    const vertices = new Float32Array(count * 3);
-    for (let i = 0; i < count; i++) {
-      vertices[i * 3] = (Math.random() - .5) * 85;
-      vertices[i * 3 + 1] = 3 + Math.random() * 37;
-      vertices[i * 3 + 2] = -50 + Math.random() * 70;
-    }
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute('position', new THREE.BufferAttribute(vertices, 3));
-    this.stars = new THREE.Points(geometry, new THREE.PointsMaterial({
-      color: 0xa5a9ff, size: .09, transparent: true, opacity: .68, depthWrite: false, blending: THREE.AdditiveBlending,
-    }));
-    this.scene.add(this.stars);
+  createAtmosphere() {
+    this.atmosphere=new THREE.Mesh(new THREE.SphereGeometry(160,28,16),shader(AtmosphereShader,{depthWrite:false,side:THREE.BackSide}));
+    this.atmosphere.position.set(0,0,0);
+    this.atmosphere.material.uniforms.uTint.value=new THREE.Color(this.theme.accent);
+    this.atmosphere.material.uniforms.uBackground.value=new THREE.Color(this.theme.background);
+    this.atmosphere.renderOrder=-5;
+    this.scene.add(this.atmosphere);
   }
 
-  createNotePool() {
-    for (let i = 0; i < 5; i++) {
-      const color = new THREE.Color(this.theme.colors[i]);
-      this.noteMaterials.push(new THREE.MeshStandardMaterial({
-        color, emissive: color, emissiveIntensity: 2.5, metalness: .32, roughness: .23,
-      }));
-    }
-    this.notes = Array.from({ length: NOTE_POOL_SIZE }, () => {
-      const mesh = new THREE.Mesh(this.noteGeometry, this.noteMaterials[0]);
-      mesh.visible = false;
-      mesh.frustumCulled = false;
-      this.scene.add(mesh);
-      return mesh;
+  createFloor() {
+    this.floor=new Reflector(new THREE.PlaneGeometry(240,220),{
+      textureWidth:768,textureHeight:432, multisample:0, clipBias:.003,
+      color:this.theme.background, shader:FloorShader,
     });
+    this.floor.material.uniforms.uTint.value=new THREE.Color(this.theme.accent);
+    this.floor.rotation.x=-Math.PI/2;
+    this.floor.position.set(0,-.55,-50);
+    this.scene.add(this.floor);
   }
 
-  createPulsePool() {
-    const circle = new THREE.CircleGeometry(.52, 26);
-    this.pulses = Array.from({ length: 90 }, (_, i) => {
-      const material = new THREE.MeshBasicMaterial({
-        color: this.theme.colors[i % 5], transparent: true, opacity: 0,
-        depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
-      });
-      const mesh = new THREE.Mesh(circle, material);
-      mesh.rotation.x = -Math.PI / 2;
-      mesh.visible = false;
-      this.scene.add(mesh);
-      return mesh;
-    });
+  createNotes() {
+    const geometry=new RoundedBoxGeometry(1,1,1,3,.14);
+    geometry.setAttribute('aEnergy',new THREE.InstancedBufferAttribute(new Float32Array(NOTE_CAP),1).setUsage(THREE.DynamicDrawUsage));
+    this.notes=batch(geometry,shader(CrystalShader),NOTE_CAP);
+    this.notes.material.uniforms.uStyle.value=this.theme.style;
+    this.scene.add(this.notes);
+    const trail=new THREE.PlaneGeometry(1,1);
+    trail.rotateX(-Math.PI/2);
+    this.trails=batch(trail,additive(TrailShader),NOTE_CAP);
+    this.trails.renderOrder=2;
+    this.scene.add(this.trails);
   }
 
-  createImpactParticles() {
-    const positions = new Float32Array(PARTICLE_CAP * 3);
-    const colors = new Float32Array(PARTICLE_CAP * 3);
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    geometry.setDrawRange(0, 0);
-    this.particleGeometry = geometry;
-    this.particleCloud = new THREE.Points(geometry, new THREE.PointsMaterial({
-      size: .19, vertexColors: true, transparent: true, opacity: .95,
-      sizeAttenuation: true, depthWrite: false, blending: THREE.AdditiveBlending,
-    }));
-    this.particleCloud.frustumCulled = false;
-    this.scene.add(this.particleCloud);
+  createImpacts() {
+    const geometry=new THREE.PlaneGeometry(1,1);
+    geometry.rotateX(-Math.PI/2);
+    this.ripples=batch(geometry,additive(RippleShader),PULSE_CAP);
+    this.ripples.renderOrder=3;
+    this.scene.add(this.ripples);
+    this.plumes=batch(new THREE.PlaneGeometry(1,1),additive(PlumeShader),PULSE_CAP);
+    this.plumes.renderOrder=3;
+    this.scene.add(this.plumes);
+
+    const pg=new THREE.BufferGeometry();
+    for(const [name,size] of [['position',3],['aTint',3],['aSize',1],['aLife',1]]) {
+      pg.setAttribute(name,new THREE.BufferAttribute(new Float32Array(PARTICLE_CAP*size),size).setUsage(THREE.DynamicDrawUsage));
+    }
+    pg.setDrawRange(0,0);
+    this.particles=new THREE.Points(pg,additive(ParticleShader));
+    this.particles.renderOrder=4;
+    this.particles.frustumCulled=false;
+    this.scene.add(this.particles);
   }
 
   constructWorld() {
-    while (this.world.children.length) {
-      const object = this.world.children[0];
-      this.world.remove(object);
-      if (object.geometry) object.geometry.dispose();
-      if (object.material) {
-        if (Array.isArray(object.material)) object.material.forEach(m => m.dispose());
-        else object.material.dispose();
-      }
+    this.dirty=true;
+    while(this.world.children.length) {
+      const o=this.world.children[0];
+      this.world.remove(o);
+      o.geometry?.dispose(); o.material?.dispose();
     }
-    this.keys = [];
-    const min = this.song?.range.min ?? 36;
-    const max = this.song?.range.max ?? 96;
-    const width = (max - min + 1) * this.laneWidth;
-    const floor = new THREE.Mesh(new THREE.PlaneGeometry(width + 3, 63), new THREE.MeshBasicMaterial({
-      color: this.theme.grid, transparent: true, opacity: .055, side: THREE.DoubleSide, depthWrite: false,
-    }));
-    floor.rotation.x = -Math.PI / 2;
-    floor.position.set(0, -.18, -24);
-    this.world.add(floor);
-    for (let pitch = min; pitch <= max + 1; pitch++) {
-      const x = (pitch - min - (max - min + 1) / 2) * this.laneWidth;
-      this.world.add(line([x, -.10, HIT_Z], [x, -.1, -46], this.theme.grid, BLACK_KEYS.has(pitch % 12) ? .07 : .17));
-    }
-    for (let z = HIT_Z; z >= -43; z -= this.speed * 1.0) {
-      this.world.add(line([-width / 2, -.10, z], [width / 2, -.10, z], this.theme.grid, .15));
-    }
-    const strike = new THREE.Mesh(new THREE.BoxGeometry(width + .5, .07, .12), new THREE.MeshBasicMaterial({
-      color: this.theme.colors[0], transparent: true, opacity: .92,
-    }));
-    strike.position.set(0, .03, HIT_Z);
-    this.world.add(strike);
-    const halo = new THREE.Mesh(new THREE.PlaneGeometry(width + 1.5, 2.8), new THREE.MeshBasicMaterial({
-      color: this.theme.colors[0], transparent: true, opacity: .065, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending,
-    }));
-    halo.rotation.x = -Math.PI / 2;
-    halo.position.set(0, -.04, HIT_Z - .12);
-    this.world.add(halo);
-    const white = new THREE.Color('#b3bbd8');
-    const black = new THREE.Color('#161b32');
-    for (let pitch = min; pitch <= max; pitch++) {
-      const isBlack = BLACK_KEYS.has(pitch % 12);
-      const material = new THREE.MeshStandardMaterial({
-        color: isBlack ? black : white,
-        emissive: new THREE.Color(this.theme.colors[pitch % 5]),
-        emissiveIntensity: .025, metalness: .25, roughness: .4,
-      });
-      const key = new THREE.Mesh(new RoundedBoxGeometry(
-        this.laneWidth * (isBlack ? .65 : .91),
-        isBlack ? .47 : .23,
-        isBlack ? 1.75 : 2.6,
-        3,
-        Math.min(this.laneWidth * .07, isBlack ? .02 : .025),
-      ), material);
-      key.position.set(this.pitchX(pitch), isBlack ? .15 : 0, isBlack ? HIT_Z + .76 : HIT_Z + 1.35);
-      this.keys.push({ pitch, key, baseY: key.position.y });
-      this.world.add(key);
-    }
-    const endbar = new THREE.Mesh(new THREE.BoxGeometry(width + .8, .12, .18), new THREE.MeshBasicMaterial({ color: 0x1d2441 }));
-    endbar.position.set(0, -.16, HIT_Z + 2.8);
-    this.world.add(endbar);
-  }
+    this.keys=[];
+    // Keep an authentic 7-white / 5-black octave. Framing is responsive rather
+    // than squeezing the pitch spacing by aspect ratio.
+    const range=this.song?.range??RANGE;
+    const natural=keyboardLayout(range,.58);
+    const framing=this.ratio==='9:16'?.63:this.ratio==='1:1'?.83:1;
+    this.layout=keyboardLayout(range,.58*Math.min(1,23/natural.width)*framing);
+    const {min,max,width,whiteSpacing}=this.layout;
 
-  pitchX(pitch) {
-    const min = this.song?.range.min ?? 36;
-    const max = this.song?.range.max ?? 96;
-    return (pitch - (min + max) / 2) * this.laneWidth;
+    const caseMat=()=>new THREE.MeshPhysicalMaterial({
+      color:0x101014,metalness:.65,roughness:.22,clearcoat:1,clearcoatRoughness:.18,
+    });
+    const deck=body(width+.76,.43,3.55,caseMat(),.10);
+    deck.position.set(0,-.31,STRIKE+1.54);
+    this.world.add(deck);
+    const brass=new THREE.MeshStandardMaterial({color:this.theme.accent,metalness:.82,roughness:.31,emissive:this.theme.accent,emissiveIntensity:.13});
+    const trim=body(width+.50,.055,.095,brass,.018);
+    trim.position.set(0,-.072,STRIKE+3.31);
+    this.world.add(trim);
+
+    // Refined ivory and polished ebony. The black keys overlap adjacent white
+    // keys as on a physical grand piano, while note lanes remain pitch-exact.
+    for(let pitch=min;pitch<=max;pitch++){
+      const black=isBlackKey(pitch);
+      const mat=new THREE.MeshPhysicalMaterial({
+        color:black?0x14151a:0xf5eddf,
+        metalness:black?.22:.02,roughness:black?.25:.27,clearcoat:black?1:.52,
+        clearcoatRoughness:.18,emissive:0x000000,emissiveIntensity:0,
+      });
+      const key=body(whiteSpacing*(black?.57:.94),black?.34:.24,black?1.77:2.97,mat,.045);
+      const y=black?.15:-.055;
+      key.position.set(this.layout.x(pitch),y,STRIKE+(black?.91:1.52));
+      this.world.add(key);
+      this.keys.push({pitch,key,y,black});
+    }
+
+    // One thin inlaid strike line replaces the old graph-paper grid.
+    const railMat=new THREE.MeshBasicMaterial({color:new THREE.Color(this.theme.accent).multiplyScalar(.90)});
+    const strike=body(width+.12,.035,.075,railMat,.014);
+    strike.position.set(0,.09,STRIKE-.035);
+    this.world.add(strike);
   }
 
   setSong(song) {
-    this.song = song;
-    this.maxDuration = song?.notes.reduce((max, note) => Math.min(20, Math.max(max, note.duration)), 4) ?? 8;
+    this.song=song;
+    this.maxDuration=song?.notes.reduce((m,n)=>Math.max(m,n.duration),4)??4;
     this.constructWorld();
   }
-
   setTheme(name) {
-    if (!THEMES[name]) return;
-    this.themeName = name;
-    this.theme = THEMES[name];
+    if(!THEMES[name])return;
+    this.themeName=name; this.theme=THEMES[name];
+    this.palette=this.theme.colors.map(c=>new THREE.Color(c));
     this.scene.background.set(this.theme.background);
-    this.scene.fog.color.set(this.theme.background);
-    this.renderer.setClearColor(this.theme.background);
-    for (let i = 0; i < this.noteMaterials.length; i++) {
-      this.noteMaterials[i].color.set(this.theme.colors[i]);
-      this.noteMaterials[i].emissive.set(this.theme.colors[i]);
-    }
+    this.rimLight.color.set(this.theme.accent);
+    this.keyLight.color.set(name==='ember'?0xffe6c6:0xe9f0ff);
+    this.atmosphere.material.uniforms.uTint.value.set(this.theme.accent);
+    this.atmosphere.material.uniforms.uBackground.value.set(this.theme.background);
+    this.atmosphere.material.uniforms.uStyle.value=this.theme.style;
+    this.floor.material.uniforms.color.value.set(this.theme.background);
+    this.floor.material.uniforms.uTint.value.set(this.theme.accent);
+    this.notes.material.uniforms.uStyle.value=this.theme.style;
     this.constructWorld();
   }
-
-  setSpeed(speed) {
-    this.speed = speed;
-    this.constructWorld();
-  }
-
-  setGlow(value) { this.glow = value; this.bloomPass.strength = value; }
-  setGrain(value) {
-    this.grain = clamp(value, 0, 0.12);
-    this.grainPass.enabled = this.grain > 0;
-    this.grainPass.uniforms.amount.value = this.grain;
-  }
-  setParticles(value) { this.particlesEnabled = Boolean(value); this.particleCloud.visible = this.particlesEnabled; }
-  setMotion(value) { this.motionEnabled = Boolean(value); }
-
-  setRatio(ratio) {
-    this.ratio = ratio;
-    this.laneWidth = ratio === '9:16' ? .22 : ratio === '1:1' ? .30 : .36;
-    this.constructWorld();
-    this.resize();
-  }
-
-  setExportSize(size) {
-    this.exportSize = size;
-    this.resize();
-  }
+  trackColors(){return this.theme.colors;}
+  setSpeed(speed){this.speed=speed;this.dirty=true;}
+  setGlow(value){this.glow=value;this.bloomPass.uniforms.uGlow.value=value;this.dirty=true;}
+  setGrain(value){this.grain=clamp(value,0,.12);this.finishPass.uniforms.uGrain.value=this.grain;this.dirty=true;}
+  setParticles(value){this.particlesEnabled=Boolean(value);this.particles.visible=this.particlesEnabled;this.dirty=true;}
+  setMotion(value){this.motionEnabled=Boolean(value);this.dirty=true;}
+  setRatio(ratio){this.ratio=ratio;this.constructWorld();this.resize();}
+  setExportSize(size){this.exportSize=size;this.resize();}
 
   resize() {
-    const w = this.exportSize?.width || Math.max(1, this.host.clientWidth);
-    const h = this.exportSize?.height || Math.max(1, this.host.clientHeight);
-    if (w < 1 || h < 1) return;
-    const pixelRatio = this.exportSize ? 1 : Math.min(window.devicePixelRatio || 1, 2);
-    this.renderer.setPixelRatio(pixelRatio);
-    this.renderer.setSize(w, h, false);
-    this.composer.setPixelRatio(pixelRatio);
-    this.composer.setSize(w, h);
-    this.fxaaPass.material.uniforms.resolution.value.set(1 / (w * pixelRatio), 1 / (h * pixelRatio));
-    const aspect = w / h;
-    this.camera.aspect = aspect;
-    this.camera.position.set(0, aspect < .85 ? 21 : aspect < 1.25 ? 16 : 13.5, aspect < .85 ? 32 : aspect < 1.25 ? 27 : 21);
-    this.camera.lookAt(0, 0, aspect < .85 ? -4 : -5);
+    this.dirty=true;
+    const w=this.exportSize?.width||Math.max(1,this.host.clientWidth);
+    const h=this.exportSize?.height||Math.max(1,this.host.clientHeight);
+    const ratio=this.exportSize?1:Math.min(window.devicePixelRatio||1,2);
+    this.aspect=w/h;
+    this.renderer.setPixelRatio(ratio);
+    this.renderer.setSize(w,h,false);
+    this.composer.setPixelRatio(ratio);
+    this.composer.setSize(w,h);
+    this.fxaaPass.material.uniforms.resolution.value.set(1/(w*ratio),1/(h*ratio));
+    this.bloomPass.uniforms.uPixel.value.set(1/(w*ratio),1/(h*ratio));
+    const rw=Math.max(360,Math.min(960,Math.round(w*ratio*.62)));
+    this.floor.getRenderTarget().setSize(rw,Math.min(960,Math.max(240,Math.round(rw/this.aspect))));
+    this.particles.material.uniforms.uPixelRatio.value=ratio;
+    this.particles.material.uniforms.uHeight.value=h*ratio;
+    this.renderer.domElement.style.width='100%';
+    this.renderer.domElement.style.height='100%';
+    this.camera.aspect=this.aspect;
     this.camera.updateProjectionMatrix();
-    // Preserve the CSS layout while recording at an independent pixel resolution.
-    this.renderer.domElement.style.width = '100%';
-    this.renderer.domElement.style.height = '100%';
   }
 
-  render(time = 0) {
-    const song = this.song;
-    const s = this.speed;
-    let shown = 0;
-    let pulses = 0;
-    let particleCount = 0;
-    const activePitches = new Set();
-    const positions = this.particleGeometry.attributes.position.array;
-    const colors = this.particleGeometry.attributes.color.array;
-    if (song) {
-      const first = lowerBound(song.notes, Math.max(0, time - this.maxDuration - .1));
-      const lastTime = time + 46 / s;
-      for (let i = first; i < song.notes.length && song.notes[i].time <= lastTime; i++) {
-        const note = song.notes[i];
-        const elapsed = time - note.time;
-        const remaining = note.duration - elapsed;
-        if (remaining <= 0) continue;
-        const head = Math.min(HIT_Z, HIT_Z - (note.time - time) * s);
-        if (head < -43) continue;
-        const length = Math.max(.11, Math.min(note.duration, remaining) * s);
-        if (shown < this.notes.length) {
-          const mesh = this.notes[shown++];
-          mesh.visible = true;
-          mesh.material = this.noteMaterials[note.track % 5];
-          mesh.position.set(this.pitchX(note.midi), .32 + (elapsed >= 0 ? .09 : 0), head - length / 2);
-          mesh.scale.set(this.laneWidth * .76, elapsed >= 0 ? .53 : .38, length);
+  setInstance(mesh,index,x,y,z,sx,sy,sz,tint) {
+    this.matrix.makeScale(sx,sy,sz);
+    this.matrix.setPosition(x,y,z);
+    mesh.setMatrixAt(index,this.matrix);
+    mesh.setColorAt(index,tint);
+  }
+
+  render(time=0) {
+    if(!this.dirty && this.lastTime===time)return;
+    this.lastTime=time;this.dirty=false;
+    const song=this.song, speed=this.speed;
+    const energy=this.notes.geometry.attributes.aEnergy;
+    const pg=this.particles.geometry;
+    const pos=pg.attributes.position.array,tint=pg.attributes.aTint.array;
+    const size=pg.attributes.aSize.array,life=pg.attributes.aLife.array;
+    const spacing=this.layout.whiteSpacing;
+    let shown=0, trails=0, rings=0, plumes=0, particles=0, pulse=0;
+    this.active.clear();
+    if(song){
+      const first=lowerBound(song.notes,Math.max(0,time-Math.max(this.maxDuration,IMPACT_LIFE)-.17));
+      const end=time+VISIBLE_DISTANCE/speed;
+      for(let i=first;i<song.notes.length&&song.notes[i].time<=end;i++){
+        const note=song.notes[i], age=time-note.time, velocity=note.velocity;
+        if(note.midi<this.layout.min||note.midi>this.layout.max)continue;
+        const x=this.layout.x(note.midi);
+        const color=this.palette[note.track%this.palette.length];
+        const span=noteSpan(note,time,speed,STRIKE);
+        if(span && span.head>STRIKE-VISIBLE_DISTANCE && shown<NOTE_CAP){
+          const width=spacing*(isBlackKey(note.midi)?.49:.54);
+          const height=.34+velocity*.19;
+          this.setInstance(this.notes,shown,x,.27+height*.5,span.center,width,height,span.length,color);
+          energy.array[shown++]=velocity;
+          // An independent low-opacity trail is intentionally subordinate to
+          // the solid crystal; its length is not mistaken for note duration.
+          const tail=Math.min(5.5,(1.4+velocity*2.35)*this.theme.trail);
+          this.setInstance(this.trails,trails++,x,-.045,span.head-span.length-tail/2,width*1.6,1,tail,color);
         }
-        if (elapsed >= 0 && remaining > 0) activePitches.add(note.midi);
-        if (elapsed > -.035 && elapsed < .58 && pulses < this.pulses.length) {
-          const age = Math.max(0, elapsed);
-          const pulse = this.pulses[pulses++];
-          pulse.visible = true;
-          pulse.position.set(this.pitchX(note.midi), .055, HIT_Z + .02);
-          const radius = .35 + age * 3;
-          pulse.scale.set(radius, radius, 1);
-          pulse.material.color.set(this.theme.colors[note.track % 5]);
-          pulse.material.opacity = (1 - age / .58) * .68;
+        if(age>=0 && age<note.duration+.16){
+          const strength=velocity*(age<note.duration?1:1-(age-note.duration)/.16);
+          if((this.active.get(note.midi)?.strength??0)<strength)this.active.set(note.midi,{strength,color,pressed:age<note.duration,note});
         }
-        if (this.particlesEnabled && elapsed >= 0 && elapsed < .65) {
-          const color = new THREE.Color(this.theme.colors[note.track % 5]);
-          for (let j = 0; j < PARTICLES_PER_HIT && particleCount < PARTICLE_CAP; j++) {
-            const seed = note.midi * 12.989 + note.time * 34.4 + j * 78.233;
-            const random = (k) => (Math.sin(seed + k * 92.12) * 43758.5453) % 1;
-            const vx = random(1) * 3;
-            const vz = random(2) * 3;
-            const idx = particleCount * 3;
-            positions[idx] = this.pitchX(note.midi) + vx * elapsed;
-            positions[idx + 1] = .22 + (2 + Math.abs(random(3)) * 4) * elapsed - 5 * elapsed * elapsed;
-            positions[idx + 2] = HIT_Z + vz * elapsed;
-            colors[idx] = color.r * (1 - elapsed / .65);
-            colors[idx + 1] = color.g * (1 - elapsed / .65);
-            colors[idx + 2] = color.b * (1 - elapsed / .65);
-            particleCount++;
-          }
+        if(age<0||age>IMPACT_LIFE)continue;
+        const envelope=Math.exp(-age*5)*velocity;
+        pulse+=envelope;
+        if(age<.75 && rings<PULSE_CAP){
+          const a=age/.75, r=spacing*(1.6+a*5.9);
+          this.tempColor.copy(color).multiplyScalar((1-a)**2*(.33+velocity*.90));
+          this.setInstance(this.ripples,rings++,x,-.025,STRIKE-.12,r,1,r,this.tempColor);
+        }
+        if(!this.particlesEnabled)continue;
+        if(age<1.10&&plumes<PULSE_CAP){
+          const a=age/1.10, h=(.65+velocity*1.8)*Math.min(1,.17+age*2.7)*this.theme.air;
+          this.tempColor.copy(color).multiplyScalar((1-a)**1.55*(.30+velocity*.65));
+          this.setInstance(this.plumes,plumes++,x,.06+h*.5,STRIKE-.17,spacing*(1.15+a*1.15),h,1,this.tempColor);
+        }
+        const count=Math.floor(28+velocity*64);
+        const seed=i*17.73+note.midi*.39;
+        for(let j=0;j<count&&particles<PARTICLE_CAP;j++){
+          const a=random01(seed+j*5.61), b=random01(seed+j*11.49+7), c=random01(seed+j*9.17+2);
+          const lifespan=(.55+b*1.1)*this.theme.air;
+          const dt=age-c*.13;
+          if(dt<0||dt>lifespan)continue;
+          const progress=dt/lifespan,theta=a*Math.PI*2;
+          const spread=(.5+b*1.35)*(1+velocity)*dt;
+          const drag=Math.exp(-dt*.5);
+          const idx=particles*3;
+          pos[idx]=x+Math.cos(theta)*spread*drag+Math.sin(dt*4+c*6)*dt*.12;
+          pos[idx+1]=.15+(1.15+b*3.1)*( .6+velocity)*dt-1.6*dt*dt;
+          pos[idx+2]=STRIKE-.16+Math.sin(theta)*spread*drag-dt*(.9+a*1.6);
+          if(pos[idx+1]<-.23)continue;
+          tint[idx]=color.r;tint[idx+1]=color.g;tint[idx+2]=color.b;
+          size[particles]=.044+c*.185;
+          life[particles]=(1-progress)**1.8*(.42+.58*velocity);
+          particles++;
         }
       }
     }
-    for (let i = shown; i < this.notes.length; i++) this.notes[i].visible = false;
-    for (let i = pulses; i < this.pulses.length; i++) this.pulses[i].visible = false;
-    this.particleGeometry.setDrawRange(0, particleCount);
-    this.particleGeometry.attributes.position.needsUpdate = true;
-    this.particleGeometry.attributes.color.needsUpdate = true;
-    this.particleCloud.visible = this.particlesEnabled;
-    for (const { pitch, key, baseY } of this.keys) {
-      const active = activePitches.has(pitch);
-      key.material.emissiveIntensity = active ? 2.3 : .025;
-      key.position.y = baseY - (active ? .045 : 0);
+    finishBatch(this.notes,shown);energy.needsUpdate=true;
+    finishBatch(this.trails,trails);
+    finishBatch(this.ripples,rings);
+    finishBatch(this.plumes,plumes);
+    this.plumes.visible=this.particlesEnabled;
+    this.plumes.material.uniforms.uTime.value=time;
+    pg.setDrawRange(0,particles);
+    for(const attr of Object.values(pg.attributes))attr.needsUpdate=true;
+    this.particles.visible=this.particlesEnabled;
+    for(const {pitch,key,y} of this.keys){
+      const active=this.active.get(pitch);
+      if(active){
+        key.material.emissive.copy(active.color);
+        key.material.emissiveIntensity=.20+active.strength*1.15;
+        key.position.y=y-(active.pressed?.045:0);
+      }else{
+        key.material.emissiveIntensity=0;
+        key.position.y=y;
+      }
     }
-    const drift = this.motionEnabled ? Math.sin(time * .17) * .37 : 0;
-    this.camera.position.x = drift;
-    this.camera.lookAt(0, 0, this.ratio === '9:16' ? -4 : -5);
-    this.stars.rotation.y = Math.sin(time * .05) * .025;
-    if (this.grainPass.enabled) this.grainPass.uniforms.frame.value = Math.floor(performance.now() / 33.33);
+    pulse=Math.min(1.3,pulse*.20);
+    const drift=this.motionEnabled?Math.sin(time*.15)*1.65:0;
+    const cameraScale=Math.max(1,this.layout.width/21);
+    const portrait=this.aspect<.86;
+    const narrow=this.aspect<1.3;
+    const distance=portrait?23:narrow?20:19.2;
+    // Keep each physical key and the strike line in the frame, even in 9:16.
+    const horizontalFit=(this.layout.width+1.7)/(2*Math.tan(THREE.MathUtils.degToRad(this.camera.fov/2))*Math.max(.4,this.aspect)*.88);
+    const z=Math.max(distance*cameraScale,STRIKE+horizontalFit*.92);
+    this.camera.position.set(drift,portrait?z*.72:z*.61,z);
+    this.camera.lookAt(0,.12,portrait?-14:narrow?-9:-6.6);
+    this.notes.material.uniforms.uTime.value=time;
+    this.trails.material.uniforms.uTime.value=time;
+    this.atmosphere.material.uniforms.uTime.value=time;
+    this.atmosphere.material.uniforms.uPulse.value=pulse;
+    this.floor.material.uniforms.uPulse.value=pulse;
+    this.floor.material.uniforms.uTime.value=time;
+    this.finishPass.uniforms.uTime.value=time;
     this.composer.render();
   }
 
-  canvas() { return this.renderer.domElement; }
-
-  dispose() {
+  canvas(){return this.renderer.domElement;}
+  dispose(){
     this.observe.disconnect();
-    this.noteGeometry.dispose();
-    for (const mat of this.noteMaterials) mat.dispose();
-    this.scene.traverse(object => {
-      if (object.geometry) object.geometry.dispose();
-      if (object.material) {
-        if (Array.isArray(object.material)) object.material.forEach(m => m.dispose());
-        else object.material.dispose();
-      }
-    });
+    this.floor.dispose();
+    this.environment.dispose();
+    this.scene.traverse(o=>{o.geometry?.dispose();o.material?.dispose();});
+    this.notes.dispose();this.trails.dispose();this.ripples.dispose();this.plumes.dispose();
     this.composer.dispose();
     this.renderer.dispose();
   }

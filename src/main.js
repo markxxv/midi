@@ -87,7 +87,7 @@ function renderTracks() {
   $('#track-list').replaceChildren();
   $('#track-count').textContent = String(song?.tracks.length || 0).padStart(2, '0');
   if (!song) return;
-  const colors = ['#b69bff', '#50f0e7', '#ff88bf', '#ffc48d', '#688bff'];
+  const colors = visualizer.trackColors();
   for (const track of song.tracks) {
     const row = document.createElement('div');
     row.className = 'track';
@@ -334,6 +334,7 @@ function bindEvents() {
   $$('.theme-swatch').forEach(button => button.addEventListener('click', () => {
     $$('.theme-swatch').forEach(other => other.classList.toggle('active', other === button));
     visualizer.setTheme(button.dataset.theme);
+    renderTracks();
   }));
   $$('#ratio-select button').forEach(button => button.addEventListener('click', () => {
     if (recorder.recording) return;
