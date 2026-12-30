@@ -7,7 +7,8 @@
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
     "preview": "vite preview --host 0.0.0.0",
-    "test": "node --test"
+    "test": "node --test",
+    "build:pages": "npm run build && node scripts/build-pages.mjs"
   },
   "dependencies": {
     "midi-file": "^1.2.4",

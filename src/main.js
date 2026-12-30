@@ -191,7 +191,7 @@ async function chooseDemo(kind) {
   try {
     let parsed;
     if (kind === 'nocturne') {
-      const response = await fetch('/demo.mid');
+      const response = await fetch(`${import.meta.env.BASE_URL}demo.mid`);
       if (!response.ok) throw new Error('Could not load the Nocturne demo.');
       parsed = parseMidi(await response.arrayBuffer(), 'Nocturne Op. 9 No. 2.mid');
     } else parsed = demoMidi(kind);

@@ -13,6 +13,15 @@ npm run dev
 
 For production: `npm run build`. For tests: `npm test`.
 
+## GitHub Pages
+
+The site is published from `main` / (root) at https://markxxv.github.io/midi/.
+The source HTML is `src/index.html`. Run `npm ci` and `npm run build:pages`
+after changing the source, then commit the generated root `index.html` and
+`pages-assets/` alongside your changes. The relative Vite base keeps all
+assets and the MIDI demo under the repository path. Do not edit the generated
+root HTML directly.
+
 ## Piano audio
 
 - **No ToneJS or oscillator synthesizer**: uses [smplr](https://github.com/danigb/smplr) and its **SplendidGrandPiano** (four velocity layers of recorded Steinway grand-piano samples).
